@@ -37,6 +37,34 @@ DEFAULTS = {
 SCRIPT_RE = re.compile(r'([\^_]\{[^}]*\})')
 LATIN_RE = re.compile(r'([A-Za-z]+)')
 
+# 构建期自检要拦的占位符；命中即视为"还没写完"
+PLACEHOLDERS = ('TODO', 'XXX', '待补充', '待填', '未填')
+
+
+class BuildError(Exception):
+    """构建期自检失败（成稿还没保存就报错，避免渲染完再肉眼返工）。"""
+
+
+def _as_lines(src):
+    """str 视为文件路径按 UTF-8 读行；list/tuple 原样返回；None 返回 None。"""
+    if src is None:
+        return None
+    if isinstance(src, str):
+        with open(src, encoding='utf-8') as f:
+            return [line.rstrip('\n').rstrip() for line in f]
+    return [str(line).rstrip() for line in src]
+
+
+def lint_docx(path, strict=False):
+    """对已存在的 docx 跑同一套 lint（build_once.py 用），返回问题清单。"""
+    doc = Document(path)
+    rb = ReportBuilder.__new__(ReportBuilder)
+    rb.doc = doc
+    rb.f = dict(DEFAULTS)
+    rb.fig_no = 0
+    rb.tbl_no = 0
+    return rb.lint(strict=strict)
+
 
 # --------------------------------------------------------------------------- #
 # 低层工具
@@ -440,10 +468,137 @@ class ReportBuilder:
             return True
         return False
 
+    # ---------------- 任务块与构建期自检 ----------------
+    def _code_auto(self, lines, indent_cm=0.5):
+        """按可用宽度自动选 9pt / 8.5pt；两人都放不下就报错，绝不静默折行。"""
+        lines = list(lines)
+        widest = max((display_width(line) for line in lines), default=1)
+        usable = usable_width_cm(self.doc)
+        cap9 = code_capacity(usable, 9.0, indent_cm)
+        cap85 = code_capacity(usable, 8.5, indent_cm)
+        if widest <= cap9:
+            size = 9.0
+        elif widest <= cap85:
+            size = 8.5
+        else:
+            bad = max(lines, key=display_width)
+            raise BuildError('代码行过宽 %d > %d（8.5pt 容量），请拆行或缩注释：%r'
+                             % (widest, cap85, bad[:60]))
+        self.code(lines, size=size, indent_cm=indent_cm)
+
+    def task(self, heading, requirement, code=None, output=None, analysis=None,
+             figures=(), tables=(), notes=(), command_intro=None,
+             result_intro=None):
+        """任务四段式骨架：要求 → 命令 → 结果（输出/图/表）→ 分析。
+
+        code / output 既可以传文件路径（按 UTF-8 读行），也可以直接传字符串列表；
+        figures 为 (图片路径, 宽度cm, 图注) 三元组列表；
+        tables 为 (表头, 行列表, 列宽cm列表, 表题) 四元组列表；
+        analysis 传 str 或 [str, ...]；notes 是分析之后追加的补充段。
+        """
+        self.h2(heading)
+        self.label('任务要求：', requirement)
+
+        lines = _as_lines(code)
+        if lines:
+            self.label('实验命令：', command_intro or '按下列脚本运行，命令与实验现场一致。')
+            self._code_auto(lines)
+
+        out = _as_lines(output)
+        if out is not None or figures or tables:
+            self.label('运行结果：', result_intro or '')
+            if out:
+                self.output(out)
+
+        for path, width, caption in figures:
+            self.figure(path, width, caption)
+        for header, rows, widths, caption in tables:
+            self.table(header, rows, widths, caption=caption)
+
+        if analysis:
+            if isinstance(analysis, str):
+                self.label('结果分析：', analysis)
+            else:
+                self.label('结果分析：', analysis[0])
+                for extra in analysis[1:]:
+                    self.body(extra)
+        for note in notes:
+            self.body(note)
+
+    def lint(self, strict=True):
+        """成稿前的确定性自检：返回问题清单；strict=True 时有问题就抛 BuildError。
+
+        查的是这次返工三轮才抓全的那几类缺陷，全部可数值判定：
+        未渲染的花括号上下标、ASCII 引号、占位符、代码折行、图注表题编号、越界引用。
+        """
+        problems = []
+        usable = usable_width_cm(self.doc)
+        fig_no, tbl_no, body = [], [], []
+
+        for idx, p in enumerate(self.doc.paragraphs, 1):
+            text = p.text
+            font = p.runs[0].font.name if p.runs else None
+            is_code = (font == self.f['code_en'])
+            if not is_code:
+                if text.strip():
+                    body.append(text)
+                    m = re.match(r'^图\s*(\d+)', text.strip())
+                    if m:
+                        fig_no.append(int(m.group(1)))
+                    m = re.match(r'^表\s*(\d+)', text.strip())
+                    if m:
+                        tbl_no.append(int(m.group(1)))
+                if re.search(r'[\^_]\{', text):
+                    problems.append('第 %d 段残留未渲染的花括号上下标（公式里不能嵌套 {}）：%s'
+                                    % (idx, text.strip()[:40]))
+                if '"' in text:
+                    problems.append('第 %d 段含 ASCII 双引号，中文正文请用“”：%s'
+                                    % (idx, text.strip()[:40]))
+                for hit in PLACEHOLDERS:
+                    if hit in text:
+                        problems.append('第 %d 段含占位符 %s：%s'
+                                        % (idx, hit, text.strip()[:40]))
+            elif text.strip():
+                size = p.runs[0].font.size.pt if p.runs[0].font.size else self.f['code_size']
+                cap = code_capacity(usable, size, 0.5)
+                width = display_width(text)
+                if width > cap:
+                    problems.append('第 %d 段等宽文本会折行 %d > %d：%s'
+                                    % (idx, width, cap, text.strip()[:40]))
+
+        for tbl in self.doc.tables:
+            for row in tbl.rows:
+                for cell in row.cells:
+                    if '"' in cell.text:
+                        problems.append('表格单元格含 ASCII 双引号：%s' % cell.text.strip()[:40])
+
+        for name, nums in (('图注', fig_no), ('表题', tbl_no)):
+            if nums != list(range(1, len(nums) + 1)):
+                problems.append('%s 编号不连续：%s（应为 1..%d）' % (name, nums, len(nums)))
+
+        joined = '\n'.join(body)
+        for prefix, have in (('图', len(fig_no)), ('表', len(tbl_no))):
+            over = sorted({int(n) for n in re.findall(prefix + r'\s*(\d+)', joined)
+                           if int(n) > have})
+            if over:
+                problems.append('正文引用了不存在的%s号 %s（实际只有 %d 个）'
+                                % (prefix, over, have))
+
+        if problems and strict:
+            raise BuildError('构建期自检发现 %d 处问题，先改构建脚本再重跑：\n  - %s'
+                             % (len(problems), '\n  - '.join(problems)))
+        return problems
+
     # ---------------- 输出 ----------------
-    def save(self, path, fallback_dir=None):
-        """保存；目标被 Word/WPS 占用时改存到 fallback_dir 并返回实际路径。"""
+    def save(self, path, fallback_dir=None, lint=True):
+        """保存；目标被 Word/WPS 占用时改存到 fallback_dir 并返回实际路径。
+
+        lint=True（默认）先跑自检：宁可在这里报错，也别渲染完再肉眼返工。
+        """
         import os
+
+        if lint:
+            self.lint()
         os.makedirs(os.path.dirname(os.path.abspath(path)) or '.', exist_ok=True)
         try:
             self.doc.save(path)

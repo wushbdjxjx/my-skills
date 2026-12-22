@@ -70,6 +70,10 @@ def main():
     ap.add_argument('--expect-tables', type=int)
     ap.add_argument('--source-images', nargs='*', default=[],
                     help='参与比对的素材图片路径')
+    ap.add_argument('--text-lint', action='store_true',
+                    help='追加文本级断言：花括号上下标残留、字面转义、ASCII 引号、占位符、图表编号')
+    ap.add_argument('--expect-pages', nargs=2, type=int, metavar=('MIN', 'MAX'),
+                    help='期望页数区间（需同时给 --pdf）')
     args = ap.parse_args()
 
     doc = Document(args.docx)
@@ -168,6 +172,59 @@ def main():
     if hits:
         problem('残留占位符 %s' % hits)
 
+    # K 文本 lint（--text-lint）：这几类缺陷靠"肉眼读全文"抓太慢，改成断言
+    if args.text_lint:
+        print('\nK. 文本 lint')
+        code_font = kit.DEFAULTS['code_en']
+        body = []
+        for p in doc.paragraphs:
+            name = p.runs[0].font.name if p.runs else None
+            if name != code_font:
+                body.append(p.text)
+        for t in doc.tables:
+            for row in t.rows:
+                for cell in row.cells:
+                    body.append(cell.text)
+        joined = '\n'.join(body)
+
+        stray = re.findall(r'[\^_]\{', joined)
+        print('  未渲染的花括号上下标: %d 处' % len(stray))
+        if stray:
+            problem('正文残留 %d 处 ^{ / _{（公式里不能嵌套花括号）' % len(stray))
+
+        esc = re.findall(r'\\n', joined)
+        print('  字面转义 \\\\n        : %d 处' % len(esc))
+        if esc:
+            problem('正文残留 %d 处字面 \\n' % len(esc))
+
+        dq = joined.count('"')
+        print('  ASCII 双引号         : %d 个' % dq)
+        if dq:
+            problem('正文含 %d 个 ASCII 双引号，中文文档请用“”' % dq)
+
+        hits = [k for k in ('TODO', 'XXX', '待补充', '待填', '未填') if k in joined]
+        nan_n = joined.count('NaN')
+        print('  占位符               : %s；NaN 出现 %d 次' % (hits or '无', nan_n))
+        if hits:
+            problem('残留占位符 %s' % hits)
+
+        for prefix, limit_name in (('图', 'figures'), ('表', 'tables')):
+            nums = [int(m.group(1)) for m in
+                    (re.match(r'^%s\s*(\d+)' % prefix, line.strip()) for line in body) if m]
+            ok = nums == list(range(1, len(nums) + 1))
+            print('  %s编号               : %s  %s'
+                  % (prefix, nums, 'OK' if ok else '不连续'))
+            if not ok:
+                problem('%s编号不连续：%s' % (prefix, nums))
+            over = sorted({'%s %s' % (prefix, m) for m in
+                           re.findall(prefix + r'\s*(\d+)', joined) if int(m) > len(nums)})
+            if over:
+                problem('正文引用了不存在的图表号：%s' % ', '.join(over))
+
+    if args.expect_pages:
+        lo, hi = args.expect_pages
+        print('\n  预期页数区间: %d–%d（需 --pdf 才校验）' % (lo, hi))
+
     # I 图片一致性
     if args.source_images:
         print('\nI. 图片一致性（md5）')
@@ -212,6 +269,12 @@ def main():
             if texts <= 6 and imgs == 0:
                 blank.append(idx)
         print('  页数 %d；疑似空白页 %s' % (len(pages), blank or '无'))
+        if args.expect_pages:
+            lo, hi = args.expect_pages
+            ok = lo <= len(pages) <= hi
+            print('  页数区间 %d–%d: %s' % (lo, hi, 'OK' if ok else '越界'))
+            if not ok:
+                problem('页数 %d 不在 %d–%d 之间' % (len(pages), lo, hi))
         if blank:
             problem('存在疑似空白页: %s' % blank)
         if len(pages) < 2:

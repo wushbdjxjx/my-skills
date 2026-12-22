@@ -4,6 +4,7 @@
 子命令
 ------
   materials <实验目录>          盘点目录结构，按类型分组并给出建议
+  doc <file.doc>               旧版 .doc 一步读文本：soffice / Word COM / 兜底抽取（三选一，会明说）
   docx <file.docx>             导出段落、表格文本与内嵌图片清单（指导书/模板都用它）
   matlab <实验目录|文件...>      列出 .m 文件内容与每行显示宽度（预判排版是否折行）
   slx <file.slx|目录>          解析 Simulink 模型：模块、传递函数参数、StopTime、示波器量程
@@ -13,6 +14,7 @@
 用法示例
 --------
   python inspect_materials.py materials "D:/实验一"
+  python inspect_materials.py doc "D:/实验一/实验指导书/实验一 xxx.doc"
   python inspect_materials.py matlab "D:/实验一" --max-width 80
   python inspect_materials.py slx "D:/实验一/R6_A.slx"
   python inspect_materials.py images "D:/实验一/实验结果"/*.jpg
@@ -24,7 +26,10 @@ import glob
 import io
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unicodedata
 import zipfile
 
@@ -308,6 +313,120 @@ def cmd_images(args):
 
 
 # --------------------------------------------------------------------------- #
+# doc（旧版 .doc 一步读到文本）
+# --------------------------------------------------------------------------- #
+SOFFICE_CANDIDATES = (
+    r'C:/Program Files/LibreOffice/program/soffice.exe',
+    r'C:/Program Files (x86)/LibreOffice/program/soffice.exe',
+)
+
+# 兜底抽取时要丢掉的 OLE 流名与样式名——它们是包结构字符串，不是正文
+DOC_NOISE = {
+    'Root Entry', 'WordDocument', 'Data', '1Table', 'SummaryInformation',
+    'DocumentSummaryInformation', 'CompObj', 'ObjectPool', 'Times New Roman',
+    'Symbol', 'Arial', 'MS Mincho', 'Table Normal', 'Default Paragraph Font',
+    'Microsoft Word', 'Unknown', 'Calibri', 'Cambria',
+}
+
+
+def _find_soffice():
+    exe = shutil.which('soffice') or shutil.which('soffice.exe')
+    if exe:
+        return exe
+    for cand in SOFFICE_CANDIDATES:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _doc_via_soffice(path, workdir):
+    soffice = _find_soffice()
+    if not soffice:
+        return None
+    try:
+        subprocess.run([soffice, '--headless', '--convert-to', 'docx',
+                        '--outdir', workdir, path],
+                       capture_output=True, timeout=180)
+    except Exception as exc:
+        print('  LibreOffice 转换失败: %s' % exc)
+        return None
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(workdir, stem + '.docx')
+    return out if os.path.isfile(out) else None
+
+
+def _doc_via_com(path, workdir):
+    try:
+        import win32com.client as win32
+    except Exception:
+        return None
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(workdir, stem + '.docx')
+    try:
+        word = win32.Dispatch('Word.Application')
+        word.Visible = False
+        doc = word.Documents.Open(os.path.abspath(path), ReadOnly=True)
+        doc.SaveAs2(os.path.abspath(out), FileFormat=16)
+        doc.Close(False)
+        word.Quit()
+    except Exception as exc:
+        print('  Word COM 转换失败: %s' % exc)
+        return None
+    return out if os.path.isfile(out) else None
+
+
+def _doc_heuristic(path, limit):
+    """没有 soffice / Word COM 时的兜底：UTF-16LE 抽取 + 噪声过滤 + 去重。"""
+    data = open(path, 'rb').read()
+    text = data.decode('utf-16-le', errors='ignore')
+    runs = re.findall(r'[\u4e00-\u9fffA-Za-z0-9 '
+                      r'\u3000-\u303f\uff00-\uffef'
+                      r'\u2018\u2019\u201c\u201d,.:;!?/()\-+_=%]{4,}', text)
+    noise = {n.lower() for n in DOC_NOISE}
+    clean, seen = [], set()
+    for run in runs:
+        s = run.strip()
+        if len(s) < 4 or s in seen:
+            continue
+        if s.lower() in noise:
+            continue
+        has_cjk = any('\u4e00' <= c <= '\u9fff' for c in s)
+        if not has_cjk and not re.search(r'[A-Za-z]{4}', s):
+            continue
+        seen.add(s)
+        clean.append(s)
+    return clean[:limit]
+
+
+def cmd_doc(args):
+    path = args.target
+    if not os.path.isfile(path):
+        sys.exit('找不到文件: %s' % path)
+    workdir = tempfile.mkdtemp(prefix='wudoc_')
+    print('# 旧版 .doc: %s' % os.path.basename(path))
+
+    converted = None
+    if _find_soffice():
+        print('[路径 1] LibreOffice headless 转换')
+        converted = _doc_via_soffice(path, workdir)
+    if not converted:
+        print('[路径 2] Word COM 转换')
+        converted = _doc_via_com(path, workdir)
+    if converted:
+        print('[完成] 已转出 %s，下面按 docx 解析\n' % converted)
+        args.target = converted
+        cmd_docx(args)
+        return
+
+    print('[路径 3] 本机既无 LibreOffice 也无 Word COM，转不了 docx。')
+    print('  正式路径：office_convert(input=%r, format="docx")，' % path)
+    print('           再把产物交给本脚本的 docx 子命令。')
+    print('  下面是兜底抽取，可能有噪声，只用来快速定位章节，别据此下结论：\n')
+    for i, run in enumerate(_doc_heuristic(path, args.limit)):
+        print('%3d | %s' % (i, run))
+
+
+# --------------------------------------------------------------------------- #
 # pdf
 # --------------------------------------------------------------------------- #
 def cmd_pdf(args):
@@ -345,6 +464,12 @@ def main():
     p = sub.add_parser('materials', help='盘点实验目录')
     p.add_argument('target')
     p.set_defaults(func=cmd_materials)
+
+    p = sub.add_parser('doc', help='旧版 .doc 一步读文本（soffice/COM/兜底）')
+    p.add_argument('target')
+    p.add_argument('--limit', type=int, default=400,
+                   help='兜底抽取最多输出多少段（默认 400）')
+    p.set_defaults(func=cmd_doc)
 
     p = sub.add_parser('docx', help='导出 docx 段落/表格/图片')
     p.add_argument('target')

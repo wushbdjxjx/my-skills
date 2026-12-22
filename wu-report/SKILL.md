@@ -2,7 +2,7 @@
 name: wu-report
 description: 从实验素材（实验指导书 .doc/.docx、MATLAB .m/.slx、结果截图、封面底稿 docx）整理出可直接提交的中文课程实验报告 DOCX：素材盘点 → 指导书与代码解析 → 仿真数据复核 → 封面改写 + 正文排版 → 结构与版面校验。用户说"根据实验指导书完成实验报告""把实验代码和结果写成报告""实验报告做成 docx"，或要修订已生成的报告（标题缩进、手写留白行数、增删附录、改封面信息）时加载。
 metadata:
-  version: "1.0"
+  version: "1.1"
   scope: local
   verified: "2026-12-22"
 ---
@@ -54,8 +54,17 @@ $PY $SK/scripts/inspect_materials.py materials "D:/实验一"
 
 ### 2. 读指导书
 
-`.doc` 旧格式 python-docx 读不了：用 `office_convert(input=..., format="docx")`，
-把结果复制进工作目录，然后
+`.doc` 旧格式 python-docx 读不了，一步到位：
+
+```bash
+$PY $SK/scripts/inspect_materials.py doc "D:/实验一/实验指导书/xxx.doc"
+```
+
+它会自动挑路径并**明说走的哪条**：有 LibreOffice → 直接转 docx 再解析；有 `win32com`
+→ 走 Word；两者都没有 → 打印一句"请用 `office_convert(input=..., format="docx")`"，
+再给一份兜底抽取。**兜底抽取只用来快速定位章节，不要当正式结果**（噪声多）。
+
+转出 docx 之后（或本来就是 docx）：
 
 ```bash
 $PY $SK/scripts/inspect_materials.py docx "exp_work/guide.docx"
@@ -108,6 +117,17 @@ $PY $SK/scripts/inspect_materials.py images "D:/实验一/实验结果"/*.jpg
 等价实现），并与理论值对照：直流增益、ζ/ωn、标准二阶超调 4.3%、63% 上升时间等。
 报告里写的每个数都要能指回"素材"或"这一步复算"。
 
+**一次启动跑完全部脚本**（别一个脚本起一次 MATLAB，冷启动约 8 s/次）：
+
+```bash
+$PY $SK/scripts/run_matlab.py --dir "D:/实验一" --out exp_work/out --all
+$PY $SK/scripts/run_matlab.py --dir "D:/实验一" --out exp_work/out --all --extra exp_work/supp.m
+```
+
+每个脚本一个 `<名字>.txt`（UTF-8）。它把脚本放进独立函数栈里跑——因为学生脚本常用
+`clear; clc;` 开头，同一 workspace 里循环 `evalc` 会被 `clear` 清掉循环变量，
+后面的脚本全部失败（这个坑真踩过，别改回去）。
+
 ### 6. 排版生成
 
 用 `scripts/docx_kit.py`，不要手搓 `add_paragraph` 后再补缩进：
@@ -137,6 +157,26 @@ print(rb.save('D:/实验一/自动控制原理实验报告.docx', fallback_dir='
 正文骨架与字号、行距、公式写法见 `references/report-outline.md`；
 可运行的最小例子见 `scripts/example_build.py`。
 
+**任务四段式用 `rb.task( )`，别每次手写 20 行**：
+
+```python
+rb.task('任务二　阻尼比 ζ 对二阶系统动态性能的影响',
+        requirement='ωn = 2 固定，ζ 取 0、0.25、0.5、1.0、2.0，绘制阶跃响应并分析影响。',
+        code='D:/实验一/N2_R1.m',              # 也可以直接传字符串列表
+        output='exp_work/out/N2_R1.txt',       # 同上
+        figures=[('实验结果/内容2任务1.jpg', 12.0, '不同阻尼比 ζ 下的单位阶跃响应')],
+        tables=[(['ζ', '分母 den'], [['0', '[1 0 4]']], [2.6, 7.6], 'ζ 与分母系数')],
+        analysis='ζ 增大使超调单调下降……')
+```
+
+它会按 `要求 → 命令 → 结果（输出/图/表）→ 分析` 依次输出，代码块宽度自动选 9pt/8.5pt，
+放不下就直接报错而不是让你交付后才发现折行。
+
+**`save( )` 会先跑 lint**：公式里嵌套花括号（`e^{−πζ/√(1−ζ²)}` 会渲染成 `e^{2)}`）、
+正文混进 ASCII 引号、占位符没删、代码超宽、图注/表题编号断号、正文引了不存在的图表号——
+只要有一项不过就抛 `BuildError` 并给出段号，成稿根本不会落盘。确实要绕过时
+`save(path, lint=False)`，但别养成习惯。
+
 写作取舍：
 
 - 命令贴真跑过的（行宽已核过），不要重写成"更漂亮"的代码；
@@ -147,9 +187,28 @@ print(rb.save('D:/实验一/自动控制原理实验报告.docx', fallback_dir='
 
 ### 7. 校验（必做）
 
+一条命令串完"构建 → lint → 文本与版面校验"：
+
+```bash
+$PY $SK/scripts/build_once.py --build exp_work/build_report.py \
+    --expect-figures 7 --expect-tables 4 \
+    --source-images "D:/实验一/实验结果"/*.jpg
+```
+
+导完 PDF 后再补分页校验（本机没有 LibreOffice 时，PDF 只能用 `office_convert` 出）：
+
+```bash
+$PY $SK/scripts/build_once.py --build exp_work/build_report.py \
+    --pdf exp_work/report.pdf --expect-pages 10 16
+```
+
+单独跑校验也行，`--text-lint` 会追加文本级断言（花括号上下标残留、字面 `\n`、
+ASCII 引号、占位符、图表编号与越界引用）：
+
 ```bash
 $PY $SK/scripts/verify_report.py "D:/实验一/报告.docx" --pdf "exp_work/报告.pdf" \
-    --expect-figures 7 --expect-tables 4 --source-images "D:/实验一/实验结果"/*.jpg
+    --expect-figures 7 --expect-tables 4 --text-lint --expect-pages 10 16 \
+    --source-images "D:/实验一/实验结果"/*.jpg
 ```
 
 检查项：标题缩进是否清零、代码行宽、表宽/图宽 ≤ 可用宽、图注数与图片数、手写留白分组行数、
@@ -170,6 +229,8 @@ PDF 由 `office_convert(input=docx, format="pdf")` 生成；页数、封面独�
 | 代码块右侧折行 | 行宽 > `(可用宽 − 缩进)/(0.55×字号)` | 缩注释、降字号（附录 8.5pt）或拆行 |
 | 图注跑到下一页、表行被拆开 | 缺 keep/cantSplit | 图段 `keep_with_next`、行加 `w:cantSplit`、表头 `w:tblHeader` |
 | 图注编号与图片数量不一致 | 手写"图 1"没跟着增删 | 由 `figure()` 自动编号，校验脚本核对 |
+| 公式渲染成 `e^{2)}` | 上标里又套了花括号：`e^{−πζ/√(1−ζ²)}` | 改成 `exp(−πζ/√(1 − ζ^{2}))`，**一处只能有一层 `{ }`**；`lint` 会拦 |
+| 正文混进 ASCII 引号 | 直接打 `"..."`，与全角“”混排 | 中文正文统一“”；`lint` 会拦（代码块豁免） |
 | 结尾"程序清单"删了但正文还提它 | 引用没同步 | 全局搜"附录/程序清单"再改 |
 
 ## 修订既有报告
